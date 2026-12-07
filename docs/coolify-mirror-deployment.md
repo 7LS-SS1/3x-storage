@@ -1,6 +1,8 @@
 # Shared backend mirrors on Coolify
 
-Prepared 2026-12-07 for Coolify v4.7.10; updated on 2026-12-08 with user-supplied networking evidence, direct read-only Coolify UI/terminal checks and a successful isolated PostgreSQL restore. [The audit and test report](coolify-mirror-audit.md) records healthy primary services, empty BullMQ snapshots, preserved paused metadata work, migration-history alignment with source `687cf371...`, explicit pool limits and restore/identity checks for the downloaded archive. Offsite/Redis recovery evidence, absence of manual schema drift, Coolify staging rendering and runtime canaries remain unverified. This is a preparation runbook, not deployment evidence; no production settings/deployment were changed.
+See [the December 8 isolated release record](coolify-mirror-release-2026-12-08.md) for current implementation, recovery and rollout status. The separate audit retains historical checkpoints; this runbook describes the deployed networking and future mirror procedure.
+
+Prepared for Coolify v4.7.10 and updated on December 8, 2026. The authorized primary rollout uses tested commit `944b967...`, isolated from deployed base `687cf371...`. PostgreSQL and Redis restore rehearsals, actual Coolify rendering, local HTTP acceptance and primary postflight checks passed. The primary now has a unique Redis alias and private API routing. The release record distinguishes actual production verification from pending public DNS/TLS, Cloudflare and Google acceptance. Recurring offsite backups remain outstanding.
 
 ## Architecture and boundaries
 
@@ -20,16 +22,16 @@ Primary retains Redis, migration, bootstrap-admin, worker and metadata-worker. M
 
 No database schema changes are introduced by this preparation. Existing IDs, ownership, public IDs, object keys, metadata, allowed domains and embed URLs remain in the shared database/bucket. Deleting or editing data in any mirror affects all applications: mirrors are not backups or tenant isolation.
 
-## Release gates — stop before production until resolved
+## Release gates for future mirrors and revisions
 
-- Review and release the actual complete source tree. The workspace already had many unrelated tracked edits and untracked metadata modules. Building an isolated commit containing only the mirror files would omit existing dependencies. Current local code is **not** confirmed to match production `main`.
+- Use the tested release checkout/commit, not the original dirty workspace or newer undeployed main. The December 8 release was built from the actual deployed source and includes its metadata dependencies.
 - Confirm primary schema/migration history matches the chosen application revision. Do not run migrations from a mirror to make it start. Keep N/N-1 API and worker payload/schema compatibility during rolling releases; additive expand/contract migrations belong to a separately approved primary release.
-- Record verified PostgreSQL and Redis network membership, stable aliases, Redis DB index/password, database schema and worker revision. No network or alias is presumed to exist.
-- Verify a restore from a recent PostgreSQL backup in an isolated environment and arrange offsite encrypted backups. The supplied December 6, 2026 / 434.63 MB / 27 executions / local-only / `0 20 * * *` facts are user-provided, not verified here. Confirm Coolify/server schedule timezone. A database dump does not back up R2 objects or Redis queues.
-- Resolve or explicitly constrain the existing same-upload complete/abort race and concurrent login failure-counter race described in the audit before unrestricted multi-instance writes. A passing sequential upload test is insufficient evidence for these races.
-- Confirm R2 CORS includes the exact new admin HTTPS origin, allowed PUT/GET/HEAD methods, required signed request headers and exposed `ETag`; preserve all existing allowed origins. This is a proposed live Cloudflare change requiring approval, not performed here.
+- Recheck PostgreSQL/Redis network membership, stable aliases, Redis DB index/password, database schema and worker revision after infrastructure or Coolify upgrades. The verified deployment uses `coolify` and Redis alias `3x-storage-shared-redis`.
+- Maintain recent PostgreSQL/Redis restore rehearsals and arrange encrypted offsite backups. The December 6 PostgreSQL archive was downloaded and restored; the December 8 Redis snapshot was validated and loaded in isolation. Current automatic database backups are local only at `0 20 * * *` UTC. A database dump does not back up R2 objects or Redis queues.
+- Retain the release's transaction locks for same-upload operations and password-login state. Their isolated concurrent-operation suites pass; rerun them when changing those contracts.
+- Confirm R2 CORS includes the exact new admin HTTPS origin, allowed PUT/GET/HEAD methods, required signed request headers and exposed `ETag`; preserve all existing allowed origins. The user is handling Cloudflare configuration separately.
 - Use canonical `PLAYER_URL` initially. Existing edge code permits only `PLAYER_ORIGIN`; changing a mirror's player domain alone will cause media 403/CORS failures. Preserve embed URLs. An independent player requires a separately reviewed exact-origin allowlist change and Worker deployment, never `*` for video CORS.
-- Primary and mirrors must run the new distributed limiter for a globally shared API budget. An old primary still uses its own memory counters; deploying only the mirror does not change it. Primary redeploy needs separate approval.
+- Primary and mirrors must run the distributed limiter for a globally shared API budget. The deployed primary release includes it; an older primary revision would use independent memory counters.
 - Test trusted proxy handling on the real Coolify → Next → Nest chain. Confirm client IP is consistent across mirrors and spoofed X-Forwarded-For cannot choose the rate-limit identity. Keep API unexposed publicly. Current Nest trust-proxy is one hop; admin login uses the first forwarded address only when trusted proxy is enabled.
 - Complete staging/browser/external-provider scenarios in the audit matrix. No untested production mirror is authorized by this document.
 
@@ -70,7 +72,7 @@ Worker concurrency, transcode settings, `WORKER_TMP_DIR`, `METADATA_VIDEO_CONCUR
 
 ## Read-only production inventory (Linux server shell)
 
-Confirm the SSH destination independently: this task names **168.146.98.132**; historical notes referred to a different IP. Do not reuse an old server address. These commands inspect only; do not run `up`, `restart`, `network connect`, prune, migration or volume removal during inventory.
+The user corrected and verified the destination as **168.144.98.132**; the original task attachment's `168.146.98.132` was not used. Verify the destination again before future operations. These commands inspect only; do not run `up`, `restart`, `network connect`, prune, migration or volume removal during inventory.
 
 ```sh
 docker ps --format 'table {{.Names}}\t{{.Image}}\t{{.Networks}}'
@@ -102,33 +104,33 @@ Record: container/image IDs, Compose project labels, both network names, network
 
 ## Durable networking and Redis choices
 
-**Confirmed production blocker (user-supplied output, 2026-12-08):** both `coolify-redis` and `redis-ffaqwgx8hxlpijelgyjuokoe-20261112T094616` advertise `redis` on `coolify`. Do not set the mirror's shared Redis URL to `redis://redis:6379/0`. Both shared network variables can name `coolify`, but the Redis host must first become a unique persistent application alias. After the proposed alias is configured and verified, the intended URL is `redis://3x-storage-shared-redis:6379/0`; that hostname is **not currently provisioned**.
+**Resolved production blocker (December 8):** Coolify Redis and application Redis both advertise generic `redis` on `coolify`. The authorized primary rollout added and verified unique alias `3x-storage-shared-redis`, retaining the existing volume/password/DB 0. Set both shared network variables to `coolify` and `SHARED_REDIS_URL=redis://3x-storage-shared-redis:6379/0`; never use the ambiguous generic hostname.
 
-Keep Coolify's Redis unchanged. Prepare an application-only change adding the unique alias to its existing `coolify` attachment, preserving other aliases/network memberships and its existing data volume/password/DB index. Inspect Coolify's rendered network keys first; do not replace the primary Compose with a networking-only snippet. Review whether primary API/worker URLs should also use the unique alias. No network creation is indicated by the inventory, and no manual connect/disconnect/restart is part of the read-only investigation.
+Keep Coolify's own Redis unchanged. Primary API/worker already use the unique application Redis alias. The full primary Compose explicitly retains `coolify` and adds the private `primary_internal` network; pair it with predefined-network attachment OFF. Do not replace it with a partial networking snippet or depend on manual network connect commands. Preserve the primary resource UUID so existing volume names remain unchanged.
 
 Read the current configuration locations without exposing environment values:
 
 ```sh
-docker inspect redis-ffaqwgx8hxlpijelgyjuokoe-20261112T094616 --format 'project={{index .Config.Labels "com.docker.compose.project"}} config_files={{index .Config.Labels "com.docker.compose.project.config_files"}} working_dir={{index .Config.Labels "com.docker.compose.project.working_dir"}}'
+docker inspect "$REDIS_CONTAINER" --format 'project={{index .Config.Labels "com.docker.compose.project"}} config_files={{index .Config.Labels "com.docker.compose.project.config_files"}} working_dir={{index .Config.Labels "com.docker.compose.project.working_dir"}}'
 ```
 
-The user subsequently confirmed that the artifact path is inaccessible. A read-only inspection of saved Coolify Compose shows no raw network declarations, with the rendered file attaching all seven services to `ffaqwgx8hxlpijelgyjuokoe` and `coolify`. Do not keep searching for or editing the artifact. Persist the final change in the repository source of truth, not the saved rendered Compose or generated deployment file.
+During preflight the user confirmed the old artifact path was inaccessible. The old raw Compose had no network declarations, while Coolify attached all seven services to the resource and `coolify` networks. The deployed release now declares its networks explicitly. Persist future changes in repository source, not generated artifact files or saved rendered Compose.
 
-### Prepared primary patch for the observed topology
+### Primary networking change and historical review patch
 
-Use [the isolated patch](patches/coolify-primary-shared-network.patch) for review against the intended primary release. It applies locally to recorded source commit `687cf3718d3957e7e00503aa35e4ea2e71f00595`; it contains only the required Dockerfile argument and primary network/internal URL changes, rather than the entire dirty workspace. The repository's primary Compose now contains those proposed changes too.
+The [isolated patch](patches/coolify-primary-shared-network.patch) records the original network-only review against source `687cf3718d3957e7e00503aa35e4ea2e71f00595`. It is historical evidence, not the complete release: deploy the tested source commit that also contains login/upload concurrency protection and the shared limiter. Do not apply the patch a second time to that release.
 
-Local API/admin image builds from a full isolated archive of that commit plus this patch passed on December 8. The built admin's serialized backend rewrite was verified as `http://primary-api-internal:4000/api/v1/:path*`. This closes the primary build-URL check; the Coolify staging render and runtime checks in the rollout sequence are still required.
+Full release builds, Coolify rendering and primary runtime checks passed on December 8. The primary admin's serialized backend rewrite is `http://primary-api-internal:4000/api/v1/:path*`, verified again against its live private DNS and HTTP readiness.
 
 - Every primary service explicitly joins existing external network `coolify`; PostgreSQL/Redis connectivity is retained when automatic predefined-network attachment is disabled.
 - Only primary Redis gains `3x-storage-shared-redis` on `coolify`. Primary API and worker use `redis://3x-storage-shared-redis:6379/0`.
 - Primary admin and API additionally join project-scoped `primary_internal`; only API advertises `primary-api-internal` there. Admin runtime and Next build-time URL both use `http://primary-api-internal:4000`. This also prevents primary admin from selecting a mirror's generic `api` alias on `coolify`.
-- Primary **Connect To Predefined Network must be OFF for the new definition**. In upstream parser v3+, leaving it on overwrites the destination-network aliases with null. That parser still adds its separate resource UUID network; no UUID is hard-coded in the patch. The user's read-only result confirms this resource has `compose_parsing_version="5"` and the setting is currently `true`, matching the reviewed parser branch. No parser-version change is needed. Keep the current setting until the coordinated approved rollout of the matching patch.
+- Primary **Connect To Predefined Network must be OFF for this definition**. With the observed parser version 5, leaving it on overwrites destination-network aliases with null. The parser still adds its resource UUID network; no UUID is hard-coded in source. The authorized rollout changed the setting from true to false together with the matching source. No parser-version change was made.
 - No shared network, PostgreSQL or Redis resource is created. Compose creates one private primary network. Existing Redis/worker volume declarations, images, passwords, DB index, jobs, worker concurrency and all other service settings are unchanged.
 
 Approved rollout sequence: verify parser/settings, Redis persistence backup/restore evidence, queue state and PostgreSQL migration history; prepare the isolated release and staging build/render; review that rendered Redis keeps the unique alias and all seven services keep both observed networks. Coordinate disabling the predefined-network setting with selecting the new revision and deploying primary; do not toggle it while an old/unrelated auto-deployment can run. Primary deployment can recreate Redis and runs its existing migration/bootstrap services, so review those effects, drain/record work and schedule the authorized maintenance window. No primary redeploy is authorized merely by receiving this patch.
 
-After that approved primary rollout, verify DNS and authenticated Redis PING from API/worker, retained volume identity/queue counts, primary admin's private routing, existing media playback and PostgreSQL connectivity. Only then set mirror shared network variables to `coolify` and shared Redis URL to the unique alias. Mirror remains blocked by the other release gates.
+After future primary rollouts, repeat private DNS and authenticated Redis checks, volume/queue identity, worker count, admin routing, existing media and PostgreSQL connectivity. The December 8 infrastructure checks passed; the existing Media Worker 403 and external-domain acceptance are recorded separately in the release report.
 
 Rollback of this **primary networking release** is distinct from stopping a mirror: first remove/stop mirror traffic so generic aliases cannot redirect primary requests, then restore the prior primary revision AND its previous predefined-network setting in a coordinated approved rollout. Retain the exact Redis volume, password and queue data; never restore Redis over writes made after rollout without reconciliation. Reverting only the setting or only the source can break connectivity. Do not delete any shared network/volume.
 
@@ -136,7 +138,7 @@ Private `default` is project-scoped; only the API has `mirror-api-internal` on i
 
 Coolify may transform Compose or attach proxy/destination networks. Review its generated Compose and inspect the actual aliases before enabling traffic. Leave **Connect To Predefined Network off** unless review confirms its generated changes preserve the private network and alias; external DB/queue networks are already declared explicitly. The proxy must reach admin:3000 on this resource's private network. If v4.7.10 does not preserve this layout, stop and prepare a reviewed networking adjustment; do not flatten all services onto `coolify`.
 
-If primary Redis has no durable alias/network, implementation stops at this gate. Proposed change, **not applied**, after explicit approval:
+For a different installation whose primary Redis has no durable alias/network, prepare a separately authorized transition:
 
 1. Choose a managed external network that survives primary Compose teardown; validate its subnet and name do not conflict.
 2. Persist primary Redis membership in the deployment configuration, retaining its current default network for `redis:6379` access from primary workers/API. Add a unique alias such as `3x-storage-shared-redis` on the external queue network. Do not change its image, password, data volume or DB index.
@@ -147,13 +149,13 @@ Retaining primary Redis is a single failure domain: primary Redis restart/redepl
 
 ## Coolify v4.7.10 deployment sequence
 
-UI wording can vary; these steps target the version supplied by the user, not a verified live screenshot.
+These steps were checked against the live v4.7.10 interface; future releases may change labels.
 
 1. Complete the release gates and isolated staging tests; record a restore test and rollback revision. Obtain approval for any production networking, primary deployment, DNS or R2/Worker change.
-2. Review the feature branch `feature/coolify-shared-backend-mirror`, merge through the normal approved release workflow, and use a verified tested SHA. Do not deploy the uncommitted workspace or automatically push to main.
+2. Use the tested `codex/shared-backend-mirror-release` branch and pinned application SHA `944b967ea17483e6f4a3a733d6dc4dc1b8329067`, or a subsequently reviewed/tested compatible release. Select **Manual deployments only**. Do not deploy the uncommitted workspace or automatically push to main.
 3. In Coolify create **Project → 3x-storage-02**, choose its production environment, then **New Resource → Application → existing 3x-storage Git repository**. Do **not** create PostgreSQL or Redis resources for the mirror.
 4. Select the verified server/destination. Build pack/strategy: **Docker Compose**; base directory `/`; Compose path **`/docker-compose.mirror.yml`**. Use the reviewed release branch/SHA (eventual `main` after approved merge).
-5. Enter runtime variables from the mapping. Keep `SHARED_DATABASE_NETWORK` and `SHARED_REDIS_NETWORK` equal to verified existing network names. Review generated Compose: exactly two services, no migrate/bootstrap, no new volumes or published host ports, correct private alias.
+5. Enter runtime variables from the mapping. Keep `SHARED_DATABASE_NETWORK` and `SHARED_REDIS_NETWORK` equal to verified existing network names. In Advanced choose **Use the stack network only** (predefined-network attachment OFF). Review generated Compose: exactly two services, no migrate/bootstrap, no new volumes or published host ports, correct private alias. Coolify still attaches its resource network for proxy routing.
 6. Assign only **admin** a domain, `https://storage-02.example.com`, internal port **3000**. API port 4000 stays private. Preserve Compose tmpfs, read-only root, dropped capabilities, logging rotation and Dockerfile health checks. Add no persistent storage definitions.
 7. After approved DNS changes, point the new A/AAAA/CNAME record at the correct ingress, preserving existing domains. If Cloudflare proxy is used, use **Full (strict)** with a valid origin certificate; no Flexible SSL. Confirm HTTPS redirects, certificate and `__Host-` cookies. Do not cache admin, `/api/*`, `/backend/*` or auth responses.
 8. Add exact Google callback/origin/referrer entries to the existing client and the R2 CORS origin after approval; retain old entries. Use canonical player/media URLs without changing the Media Worker.
