@@ -72,6 +72,12 @@ services:
       timeout: 5s
       retries: 10
     logging: *app-logging
+    # Disable Coolify "Connect To Predefined Network" for this definition:
+    # its parser overwrites aliases on the automatically attached network.
+    networks:
+      coolify:
+        aliases:
+          - 3x-storage-shared-redis
 
   migrate:
     build:
@@ -84,6 +90,8 @@ services:
       <<: *database-environment
       NODE_ENV: production
     logging: *app-logging
+    networks:
+      coolify:
 
   bootstrap-admin:
     build:
@@ -112,12 +120,16 @@ services:
         fi;
         exec ./node_modules/.bin/tsx prisma/bootstrap-admin.ts
     logging: *app-logging
+    networks:
+      coolify:
 
   api:
     build:
       context: .
       dockerfile: Dockerfile
       target: api
+      args:
+        INTERNAL_API_URL: http://primary-api-internal:4000
     restart: unless-stopped
     depends_on:
       redis:
@@ -134,7 +146,7 @@ services:
         - *google-environment
       NODE_ENV: production
       PORT: 4000
-      REDIS_URL: redis://redis:6379/0
+      REDIS_URL: redis://3x-storage-shared-redis:6379/0
       REDIS_PASSWORD: ${REDIS_PASSWORD:?Generate a strong Redis password}
       TRUST_PROXY: "true"
       ENABLE_API_DOCS: "false"
@@ -154,6 +166,11 @@ services:
     <<: *app-security
     logging: *app-logging
     stop_grace_period: 30s
+    networks:
+      primary_internal:
+        aliases:
+          - primary-api-internal
+      coolify:
 
   metadata-worker:
     build:
@@ -179,6 +196,8 @@ services:
     <<: *app-security
     logging: *app-logging
     stop_grace_period: 45s
+    networks:
+      coolify:
 
   worker:
     build:
@@ -198,7 +217,7 @@ services:
         - *r2-private-environment
         - *google-environment
       NODE_ENV: production
-      REDIS_URL: redis://redis:6379/0
+      REDIS_URL: redis://3x-storage-shared-redis:6379/0
       REDIS_PASSWORD: ${REDIS_PASSWORD:?Generate a strong Redis password}
       UPLOAD_PART_SIZE_BYTES: ${UPLOAD_PART_SIZE_BYTES:-16777216}
       DRIVE_IMPORT_CONCURRENCY: ${DRIVE_IMPORT_CONCURRENCY:-2}
@@ -213,12 +232,16 @@ services:
     <<: *app-security
     logging: *app-logging
     stop_grace_period: 2m
+    networks:
+      coolify:
 
   admin:
     build:
       context: .
       dockerfile: Dockerfile
       target: admin
+      args:
+        INTERNAL_API_URL: http://primary-api-internal:4000
     restart: unless-stopped
     depends_on:
       api:
@@ -234,7 +257,7 @@ services:
       NODE_ENV: production
       PORT: 3000
       HOSTNAME: 0.0.0.0
-      API_URL: http://api:4000
+      API_URL: http://primary-api-internal:4000
       TRUST_PROXY: "true"
     expose:
       - "3000"
@@ -244,6 +267,18 @@ services:
     <<: *app-security
     logging: *app-logging
     stop_grace_period: 30s
+    networks:
+      primary_internal:
+      coolify:
+
+# Explicit membership keeps database/queue connectivity when Coolify's
+# automatic predefined-network attachment is disabled. Coolify parser v3
+# still attaches its resource UUID network. Do not hard-code that UUID here.
+networks:
+  primary_internal:
+  coolify:
+    external: true
+    name: coolify
 
 volumes:
   redis_data:

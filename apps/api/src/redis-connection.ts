@@ -17,7 +17,12 @@ export function redisConnectionSettings(environment: RedisEnvironment = process.
 export function createRedisConnection() {
   const settings = redisConnectionSettings();
   return new IORedis(settings.url, {
-    maxRetriesPerRequest: null,
+    // HTTP producers must fail promptly during an outage. Workers keep their
+    // separate, indefinitely reconnecting client in apps/worker.
+    maxRetriesPerRequest: 1,
+    enableOfflineQueue: false,
+    connectTimeout: 5_000,
+    commandTimeout: 5_000,
     enableReadyCheck: true,
     ...(settings.password ? { password: settings.password } : {})
   });

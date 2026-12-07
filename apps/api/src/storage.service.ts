@@ -192,7 +192,8 @@ export class StorageService {
               ETag: part.etag
             }))
         }
-      })
+      }),
+      { abortSignal: AbortSignal.timeout(40_000) }
     );
   }
 
@@ -204,7 +205,8 @@ export class StorageService {
           Bucket: config.bucket,
           Key: storageKey,
           UploadId: uploadId
-        })
+        }),
+        { abortSignal: AbortSignal.timeout(15_000) }
       );
     } catch (error) {
       const name = safeStorageError(error);
@@ -216,7 +218,8 @@ export class StorageService {
     const config = this.config();
     try {
       const result = await this.s3().send(
-        new HeadObjectCommand({ Bucket: config.bucket, Key: storageKey })
+        new HeadObjectCommand({ Bucket: config.bucket, Key: storageKey }),
+        { abortSignal: AbortSignal.timeout(15_000) }
       );
       return {
         exists: true as const,

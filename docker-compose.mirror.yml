@@ -1,0 +1,144 @@
+# Mirror only: no migrations, bootstrap, workers, local databases or volumes.
+# See docs/coolify-mirror-deployment.md before enabling production traffic.
+x-database-environment: &database-environment
+  DATABASE_URL: ${DATABASE_URL:?Set the Coolify PostgreSQL internal URL}
+  DIRECT_DATABASE_URL: ${DIRECT_DATABASE_URL:?Set the direct Coolify PostgreSQL URL}
+
+x-public-environment: &public-environment
+  APP_URL: ${APP_URL:?Set the public HTTPS admin URL}
+  ADMIN_URL: ${ADMIN_URL:?Set the public HTTPS admin URL}
+  PLAYER_URL: ${PLAYER_URL:?Set the public HTTPS player URL}
+  MEDIA_URL: ${MEDIA_URL:?Set the Cloudflare media Worker HTTPS URL}
+
+x-security-environment: &security-environment
+  SESSION_COOKIE_NAME: ${SESSION_COOKIE_NAME:-__Host-video_session}
+  SESSION_TTL_SECONDS: ${SESSION_TTL_SECONDS:-3600}
+  SESSION_ABSOLUTE_TTL_SECONDS: ${SESSION_ABSOLUTE_TTL_SECONDS:-28800}
+  SESSION_SECRET: ${SESSION_SECRET:?Copy the existing primary session secret}
+  CSRF_SECRET: ${CSRF_SECRET:?Copy the existing primary CSRF secret}
+  IP_HASH_SALT: ${IP_HASH_SALT:?Copy the existing primary IP hash salt}
+  MEDIA_SIGNING_SECRET: ${MEDIA_SIGNING_SECRET:?Use the same secret configured on the Cloudflare media Worker}
+
+x-r2-public-environment: &r2-public-environment
+  STORAGE_DRIVER: r2
+  R2_ACCOUNT_ID: ${R2_ACCOUNT_ID:?Set the Cloudflare account ID}
+  R2_BUCKET: ${R2_BUCKET:?Set the R2 bucket name}
+  R2_S3_ENDPOINT: ${R2_S3_ENDPOINT:-}
+
+x-r2-private-environment: &r2-private-environment
+  R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:?Set a bucket-scoped R2 access key}
+  R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:?Set the matching R2 secret key}
+
+x-google-environment: &google-environment
+  GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+  GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+  GOOGLE_OAUTH_REDIRECT_URI: ${GOOGLE_OAUTH_REDIRECT_URI:-}
+  GOOGLE_PICKER_API_KEY: ${GOOGLE_PICKER_API_KEY:-}
+  GOOGLE_CLOUD_PROJECT_NUMBER: ${GOOGLE_CLOUD_PROJECT_NUMBER:-}
+  GOOGLE_TOKEN_ENCRYPTION_KEY: ${GOOGLE_TOKEN_ENCRYPTION_KEY:-}
+
+x-app-security: &app-security
+  read_only: true
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+
+x-app-logging: &app-logging
+  driver: json-file
+  options:
+    max-size: 20m
+    max-file: "5"
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: api
+      args:
+        INTERNAL_API_URL: http://mirror-api-internal:4000
+    restart: unless-stopped
+    environment:
+      <<:
+        - *database-environment
+        - *public-environment
+        - *security-environment
+        - *r2-public-environment
+        - *r2-private-environment
+        - *google-environment
+      NODE_ENV: production
+      PORT: 4000
+      REDIS_URL: ${SHARED_REDIS_URL:?Set the verified private shared Redis URL, including database index}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Copy the existing shared Redis password}
+      TRUST_PROXY: "true"
+      ENABLE_API_DOCS: "false"
+      STORAGE_CAPACITY_BYTES: ${STORAGE_CAPACITY_BYTES:-}
+      MEDIA_URL_TTL_SECONDS: ${MEDIA_URL_TTL_SECONDS:-600}
+      UPLOAD_MAX_FILE_BYTES: ${UPLOAD_MAX_FILE_BYTES:-21474836480}
+      UPLOAD_MULTIPART_THRESHOLD_BYTES: ${UPLOAD_MULTIPART_THRESHOLD_BYTES:-104857600}
+      UPLOAD_PART_SIZE_BYTES: ${UPLOAD_PART_SIZE_BYTES:-16777216}
+      UPLOAD_URL_TTL_SECONDS: ${UPLOAD_URL_TTL_SECONDS:-3600}
+      UPLOAD_SESSION_TTL_SECONDS: ${UPLOAD_SESSION_TTL_SECONDS:-86400}
+      UPLOAD_MAX_CONCURRENT_FILES: ${UPLOAD_MAX_CONCURRENT_FILES:-1}
+      UPLOAD_MAX_CONCURRENT_PARTS: ${UPLOAD_MAX_CONCURRENT_PARTS:-2}
+    expose:
+      - "4000"
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    <<: *app-security
+    logging: *app-logging
+    stop_grace_period: 30s
+
+    networks:
+      default:
+        aliases:
+          - mirror-api-internal
+      database:
+      queues:
+
+  admin:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: admin
+      args:
+        INTERNAL_API_URL: http://mirror-api-internal:4000
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      <<:
+        - *database-environment
+        - *public-environment
+        - *security-environment
+        - *r2-public-environment
+      NODE_ENV: production
+      PORT: 3000
+      HOSTNAME: 0.0.0.0
+      API_URL: http://mirror-api-internal:4000
+      TRUST_PROXY: "true"
+    expose:
+      - "3000"
+    tmpfs:
+      - /app/apps/admin/.next/cache:rw,noexec,nosuid,size=128m
+      - /tmp:rw,noexec,nosuid,size=64m
+    <<: *app-security
+    logging: *app-logging
+    stop_grace_period: 30s
+
+    networks:
+      default:
+      database:
+
+# Keep the private alias ONLY on this project-scoped network. Never enable a
+# Coolify override that publishes mirror-api-internal on a shared network.
+networks:
+  default:
+  database:
+    external: true
+    name: ${SHARED_DATABASE_NETWORK:?Set the verified existing PostgreSQL network}
+  queues:
+    external: true
+    name: ${SHARED_REDIS_NETWORK:?Set the verified durable shared Redis network}

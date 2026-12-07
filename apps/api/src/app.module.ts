@@ -1,6 +1,7 @@
 import { Module } from "@nestjs/common";
 import { APP_GUARD } from "@nestjs/core";
 import { ThrottlerGuard, ThrottlerModule } from "@nestjs/throttler";
+import { SharedThrottlerModule, SharedThrottlerStorage } from "./shared-throttler";
 import { HealthController } from "./health.controller";
 import { PlaybackController } from "./playback.controller";
 import { PrismaService } from "./prisma.service";
@@ -27,7 +28,11 @@ import { MetadataVideoFrames } from "./metadata-video-frames";
 import { MetadataVideoJobs, MetadataVideoJobsController } from "./metadata-video-jobs.service";
 
 @Module({
-  imports: [ThrottlerModule.forRoot([{ ttl: 60_000, limit: 120 }])],
+  imports: [ThrottlerModule.forRootAsync({
+    imports: [SharedThrottlerModule],
+    inject: [SharedThrottlerStorage],
+    useFactory: (storage: SharedThrottlerStorage) => ({ throttlers: [{ ttl: 60_000, limit: 120 }], storage })
+  })],
   controllers: [
     HealthController,
     PlaybackController,

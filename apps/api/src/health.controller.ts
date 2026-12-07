@@ -1,11 +1,13 @@
 import { Controller, Get, Res } from "@nestjs/common";
 import type { Response } from "express";
+import { SkipThrottle } from "@nestjs/throttler";
 import { DriveImportQueueService } from "./drive-import-queue.service";
 import { PrismaService } from "./prisma.service";
 import { StorageService } from "./storage.service";
 import { MediaProcessingQueueService } from "./media-processing-queue.service";
 
 @Controller("health")
+@SkipThrottle()
 export class HealthController {
   constructor(
     private readonly prisma: PrismaService,

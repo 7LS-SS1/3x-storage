@@ -4,13 +4,15 @@ import {
   ConflictException,
   Controller,
   Get,
+  HttpException,
   NotFoundException,
   Param,
   Post,
   Req,
+  ServiceUnavailableException,
   UseGuards
 } from "@nestjs/common";
-import type { UploadSession } from "@prisma/client";
+import type { Prisma, UploadSession } from "@prisma/client";
 import { SkipThrottle } from "@nestjs/throttler";
 import { randomUUID } from "node:crypto";
 import { extname } from "node:path";
@@ -194,8 +196,40 @@ export class UploadsController {
     private readonly mediaQueue: MediaProcessingQueueService
   ) {}
 
+  private transactionClient?: Prisma.TransactionClient;
+
+  private get db() { return this.transactionClient ?? this.prisma; }
+
+  private atomic<T>(work: (transaction: Prisma.TransactionClient) => Promise<T>) {
+    return this.transactionClient ? work(this.transactionClient) : this.prisma.$transaction(work);
+  }
+
+  private async withSessionLock<T>(id: string, work: (controller: UploadsController) => Promise<T>): Promise<T> {
+    const outcome = await this.prisma.$transaction(async transaction => {
+      await transaction.$executeRawUnsafe("SET LOCAL lock_timeout = '5s'");
+      const [lock] = await transaction.$queryRaw<Array<{ acquired: boolean }>>`
+        SELECT pg_try_advisory_xact_lock(35710, hashtext(${id})) AS acquired`;
+      // Existing upload clients retry 503, including parallel part recording.
+      // Keep terminal-state conflicts as 409 so they are not retried blindly.
+      if (!lock?.acquired) throw new ServiceUnavailableException("เซสชันอัปโหลดกำลังทำงาน กรุณาลองอีกครั้ง");
+      await transaction.$queryRaw`SELECT id FROM "UploadSession" WHERE id = ${id} FOR UPDATE`;
+      const controller = new UploadsController(this.prisma, this.storage, this.mediaQueue);
+      controller.transactionClient = transaction;
+      try {
+        return { value: await work(controller), error: null };
+      } catch (error) {
+        // Persist intentional FAILED/EXPIRED states before returning an HTTP
+        // conflict. Database/network errors instead roll the transaction back.
+        if (error instanceof HttpException) return { value: undefined, error };
+        throw error;
+      }
+    }, { maxWait: 5_000, timeout: 120_000 });
+    if (outcome.error) throw outcome.error;
+    return outcome.value as T;
+  }
+
   private async ownedSession(id: string, userId: string) {
-    const session = await this.prisma.uploadSession.findFirst({
+    const session = await this.db.uploadSession.findFirst({
       where: { id, uploadedById: userId },
       include: { parts: { orderBy: { partNumber: "asc" } } }
     });
@@ -208,26 +242,30 @@ export class UploadsController {
       session.expiresAt <= new Date() &&
       !["COMPLETED", "ABORTED", "EXPIRED"].includes(session.status)
     ) {
-      await this.storage
-        .abortMultipartUpload(session.storageKey, session.storageUploadId)
-        .catch(() => undefined);
-      await this.prisma.$transaction([
-        this.prisma.uploadSession.update({
+      if ((await this.storage.headObject(session.storageKey)).exists) {
+        throw new ConflictException("ไฟล์ถูกจัดเก็บแล้ว กรุณายืนยันการอัปโหลดอีกครั้ง");
+      }
+      await this.storage.abortMultipartUpload(session.storageKey, session.storageUploadId);
+      if ((await this.storage.headObject(session.storageKey)).exists) {
+        throw new ConflictException("ไฟล์ถูกจัดเก็บแล้ว กรุณายืนยันการอัปโหลดอีกครั้ง");
+      }
+      await this.atomic(async transaction => {
+        await transaction.uploadSession.update({
           where: { id: session.id },
           data: { status: "EXPIRED", failureReason: "UPLOAD_SESSION_EXPIRED" }
-        }),
-        this.prisma.video.update({
+        });
+        await transaction.video.update({
           where: { id: session.videoId },
           data: { status: "FAILED", processingError: "เซสชันอัปโหลดหมดอายุ" }
-        })
-      ]);
+        });
+      });
       throw new ConflictException("เซสชันอัปโหลดหมดอายุแล้ว");
     }
   }
 
   @Get("configuration")
   async configuration() {
-    const systemConfig = await this.prisma.systemConfig.findUnique({
+    const systemConfig = await this.db.systemConfig.findUnique({
       where: { id: 1 },
       select: { uploadsEnabled: true, defaultCategoryId: true }
     });
@@ -268,7 +306,7 @@ export class UploadsController {
   async initiate(@Req() request: AdminRequest, @Body() body: unknown) {
     const parsed = initiateSchema.safeParse(body);
     if (!parsed.success) throw new BadRequestException("ข้อมูลไฟล์อัปโหลดไม่ถูกต้อง");
-    const systemConfig = await this.prisma.systemConfig.findUnique({
+    const systemConfig = await this.db.systemConfig.findUnique({
       where: { id: 1 },
       select: { uploadsEnabled: true, defaultCategoryId: true }
     });
@@ -304,7 +342,7 @@ export class UploadsController {
         ? systemConfig?.defaultCategoryId || null
         : parsed.data.categoryId;
     if (categoryId) {
-      const category = await this.prisma.category.findFirst({
+      const category = await this.db.category.findFirst({
         where: { id: categoryId, active: true },
         select: { id: true }
       });
@@ -312,7 +350,7 @@ export class UploadsController {
     }
 
     const mimeType = declaredMime || preferredMimeTypes[extension] || "application/octet-stream";
-    const resumable = await this.prisma.uploadSession.findFirst({
+    const resumable = await this.db.uploadSession.findFirst({
       where: {
         uploadedById: request.auth.user.id,
         originalFilename: filename,
@@ -337,7 +375,7 @@ export class UploadsController {
       throw new BadRequestException("ไฟล์นี้ต้องแบ่งเป็นจำนวนส่วนมากเกินไป");
     }
 
-    const video = await this.prisma.video.create({
+    const video = await this.db.video.create({
       data: {
         title: parsed.data.title || safeTitle(filename),
         originalFilename: filename,
@@ -354,7 +392,7 @@ export class UploadsController {
     try {
       storageUploadId = await this.storage.createMultipartUpload(storageKey, mimeType);
     } catch (error) {
-      await this.prisma.video.delete({ where: { id: video.id } });
+      await this.db.video.delete({ where: { id: video.id } });
       throw error;
     }
 
@@ -365,7 +403,7 @@ export class UploadsController {
         900,
         604_800
       );
-      const session = await this.prisma.uploadSession.create({
+      const session = await this.db.uploadSession.create({
         data: {
           videoId: video.id,
           uploadedById: request.auth.user.id,
@@ -382,7 +420,7 @@ export class UploadsController {
         },
         include: { parts: true }
       });
-      await this.prisma.auditLog.create({
+      await this.db.auditLog.create({
         data: {
           actorUserId: request.auth.user.id,
           action: "VIDEO_UPLOAD_STARTED",
@@ -401,7 +439,7 @@ export class UploadsController {
       await this.storage
         .abortMultipartUpload(storageKey, storageUploadId)
         .catch(() => undefined);
-      await this.prisma.video.delete({ where: { id: video.id } });
+      await this.db.video.delete({ where: { id: video.id } });
       throw error;
     }
   }
@@ -412,7 +450,8 @@ export class UploadsController {
     @Req() request: AdminRequest,
     @Param("id") id: string,
     @Body() body: unknown
-  ) {
+  ): Promise<{ parts: { partNumber: number; url: string; expiresIn: number }[] }> {
+    if (!this.transactionClient) return this.withSessionLock(id, controller => controller.presign(request, id, body));
     const parsed = presignSchema.safeParse(body);
     if (!parsed.success) throw new BadRequestException("รายการส่วนอัปโหลดไม่ถูกต้อง");
     const session = await this.ownedSession(id, request.auth.user.id);
@@ -442,7 +481,7 @@ export class UploadsController {
       }))
     );
     if (session.status === "INITIATED") {
-      await this.prisma.uploadSession.update({
+      await this.db.uploadSession.update({
         where: { id: session.id },
         data: { status: "UPLOADING", failureReason: null }
       });
@@ -456,7 +495,8 @@ export class UploadsController {
     @Req() request: AdminRequest,
     @Param("id") id: string,
     @Body() body: unknown
-  ) {
+  ): Promise<{ recorded: boolean }> {
+    if (!this.transactionClient) return this.withSessionLock(id, controller => controller.recordPart(request, id, body));
     const parsed = recordPartSchema.safeParse(body);
     if (!parsed.success) throw new BadRequestException("ข้อมูลส่วนอัปโหลดไม่ถูกต้อง");
     const session = await this.ownedSession(id, request.auth.user.id);
@@ -467,7 +507,7 @@ export class UploadsController {
     if (parsed.data.partNumber > session.expectedParts) {
       throw new BadRequestException("หมายเลขส่วนอัปโหลดไม่ถูกต้อง");
     }
-    await this.prisma.uploadPart.upsert({
+    await this.db.uploadPart.upsert({
       where: {
         uploadSessionId_partNumber: {
           uploadSessionId: session.id,
@@ -493,15 +533,29 @@ export class UploadsController {
     @Req() request: AdminRequest,
     @Param("id") id: string,
     @Body() body: unknown
-  ) {
+  ): Promise<{ completed: boolean; idempotent: boolean; videoId: string }> {
+    if (!this.transactionClient) {
+      const result = await this.withSessionLock(id, controller => controller.complete(request, id, body));
+      try {
+        await this.mediaQueue.enqueue(result.videoId);
+      } catch {
+        await this.db.video.update({ where: { id: result.videoId }, data: {
+          processingError: "อัปโหลดสำเร็จ แต่ยังไม่สามารถเข้าคิวแปลง HLS ได้"
+        } });
+        throw new ConflictException("อัปโหลดสำเร็จ แต่ไม่สามารถเริ่มการแปลง HLS ได้ กรุณาลองใหม่");
+      }
+      return result;
+    }
     const parsed = completeSchema.safeParse(body);
     if (!parsed.success) throw new BadRequestException("ข้อมูลยืนยันการอัปโหลดไม่ถูกต้อง");
     const session = await this.ownedSession(id, request.auth.user.id);
     if (session.status === "COMPLETED") {
-      await this.mediaQueue.enqueue(session.videoId);
       return { completed: true, idempotent: true, videoId: session.videoId };
     }
-    await this.expireIfNeeded(session);
+    // A previous request may have stored the object but lost its DB transaction.
+    // Recover that same object/identity even if its session has since expired.
+    let object = await this.storage.headObject(session.storageKey);
+    if (!object.exists) await this.expireIfNeeded(session);
 
     const sortedParts = parsed.data.parts
       .slice()
@@ -513,18 +567,19 @@ export class UploadsController {
       throw new BadRequestException("รายการส่วนอัปโหลดไม่ครบหรือเรียงลำดับไม่ถูกต้อง");
     }
 
-    const claimed = await this.prisma.uploadSession.updateMany({
+    const claimed = await this.db.uploadSession.updateMany({
       where: {
         id: session.id,
-        status: { in: ["INITIATED", "UPLOADING", "FAILED"] }
+        status: { in: object.exists
+          ? ["INITIATED", "UPLOADING", "FAILED", "COMPLETING", "ABORTED", "EXPIRED"]
+          : ["INITIATED", "UPLOADING", "FAILED", "COMPLETING"] }
       },
       data: { status: "COMPLETING", failureReason: null }
     });
-    if (claimed.count === 0 && session.status !== "COMPLETING") {
+    if (claimed.count === 0) {
       throw new ConflictException("เซสชันอัปโหลดอยู่ในสถานะที่ไม่สามารถยืนยันได้");
     }
 
-    let object = await this.storage.headObject(session.storageKey);
     if (!object.exists) {
       try {
         await this.storage.completeMultipartUpload(
@@ -540,7 +595,7 @@ export class UploadsController {
           contentType: null
         }));
         if (!object.exists) {
-          await this.prisma.uploadSession.update({
+          await this.db.uploadSession.update({
             where: { id: session.id },
             data: {
               status: "FAILED",
@@ -553,7 +608,7 @@ export class UploadsController {
       }
     }
     if (object.sizeBytes !== Number(session.sizeBytes)) {
-      await this.prisma.uploadSession.update({
+      await this.db.uploadSession.update({
         where: { id: session.id },
         data: { status: "FAILED", failureReason: "OBJECT_SIZE_MISMATCH" }
       });
@@ -561,7 +616,7 @@ export class UploadsController {
     }
 
     const completedAt = new Date();
-    await this.prisma.$transaction(async transaction => {
+    await this.atomic(async transaction => {
       for (const part of sortedParts) {
         await transaction.uploadPart.upsert({
           where: {
@@ -626,39 +681,37 @@ export class UploadsController {
       });
     });
 
-    try {
-      await this.mediaQueue.enqueue(session.videoId);
-    } catch {
-      await this.prisma.video.update({
-        where: { id: session.videoId },
-        data: { processingError: "อัปโหลดสำเร็จ แต่ยังไม่สามารถเข้าคิวแปลง HLS ได้" }
-      });
-      throw new ConflictException("อัปโหลดสำเร็จ แต่ไม่สามารถเริ่มการแปลง HLS ได้ กรุณาลองใหม่");
-    }
     return { completed: true, idempotent: false, videoId: session.videoId };
   }
 
   @Post(":id/abort")
-  async abort(@Req() request: AdminRequest, @Param("id") id: string) {
+  async abort(@Req() request: AdminRequest, @Param("id") id: string): Promise<{ aborted: boolean; idempotent: boolean }> {
+    if (!this.transactionClient) return this.withSessionLock(id, controller => controller.abort(request, id));
     const session = await this.ownedSession(id, request.auth.user.id);
     if (session.status === "ABORTED") return { aborted: true, idempotent: true };
     if (session.status === "COMPLETED") {
       throw new ConflictException("ไฟล์นี้อัปโหลดเสร็จแล้วและไม่สามารถยกเลิกได้");
     }
+    if ((await this.storage.headObject(session.storageKey)).exists) {
+      throw new ConflictException("ไฟล์ถูกจัดเก็บแล้ว กรุณายืนยันการอัปโหลดอีกครั้ง");
+    }
     await this.storage.abortMultipartUpload(
       session.storageKey,
       session.storageUploadId
     );
-    await this.prisma.$transaction([
-      this.prisma.uploadSession.update({
+    if ((await this.storage.headObject(session.storageKey)).exists) {
+      throw new ConflictException("ไฟล์ถูกจัดเก็บแล้ว กรุณายืนยันการอัปโหลดอีกครั้ง");
+    }
+    await this.atomic(async transaction => {
+      await transaction.uploadSession.update({
         where: { id: session.id },
         data: { status: "ABORTED", failureReason: null }
-      }),
-      this.prisma.video.update({
+      });
+      await transaction.video.update({
         where: { id: session.videoId },
         data: { status: "FAILED", processingError: "ผู้ใช้งานยกเลิกการอัปโหลด" }
-      }),
-      this.prisma.auditLog.create({
+      });
+      await transaction.auditLog.create({
         data: {
           actorUserId: request.auth.user.id,
           action: "VIDEO_UPLOAD_ABORTED",
@@ -667,13 +720,14 @@ export class UploadsController {
           metadataJson: { uploadSessionId: session.id },
           userAgent: request.headers["user-agent"]?.slice(0, 512)
         }
-      })
-    ]);
+      });
+    });
     return { aborted: true, idempotent: false };
   }
 
   @Get(":id")
-  async getStatus(@Req() request: AdminRequest, @Param("id") id: string) {
+  async getStatus(@Req() request: AdminRequest, @Param("id") id: string): Promise<{ upload: ReturnType<typeof serializeSession> }> {
+    if (!this.transactionClient) return this.withSessionLock(id, controller => controller.getStatus(request, id));
     const session = await this.ownedSession(id, request.auth.user.id);
     await this.expireIfNeeded(session);
     return { upload: serializeSession(session) };

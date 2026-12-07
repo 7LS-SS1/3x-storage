@@ -27,13 +27,17 @@ RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
 
 FROM workspace AS build
 COPY . .
+# Dependencies were installed above with the frozen lockfile. Do not trigger
+# pnpm's automatic reinstall while invoking each workspace build script.
+ENV pnpm_config_verify_deps_before_run=false
 
 # Prisma only needs syntactically valid URLs while generating the client.
 ENV DATABASE_URL="postgresql://build:build@127.0.0.1:5432/build"
 ENV DIRECT_DATABASE_URL="postgresql://build:build@127.0.0.1:5432/build"
 # Next.js serializes rewrites during build. This hostname is the private
 # Compose service and is never exposed to the browser.
-ENV API_URL="http://api:4000"
+ARG INTERNAL_API_URL=http://api:4000
+ENV API_URL=${INTERNAL_API_URL}
 
 RUN pnpm --filter @video/shared build \
     && pnpm --filter @video/player build \

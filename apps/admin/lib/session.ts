@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { cookies, headers } from "next/headers";
 import { redirect } from "next/navigation";
 import type { NextRequest, NextResponse } from "next/server";
+import type { Prisma } from "@prisma/client";
 import { prisma } from "./prisma";
 import { getRequestFingerprint, keyedHash, safeEqualHex, sha256 } from "./request-security";
 import { securityConfig } from "./security-config";
@@ -17,7 +18,7 @@ function randomToken() {
   return randomBytes(32).toString("base64url");
 }
 
-export async function createSession(request: NextRequest, response: NextResponse, userId: string) {
+export async function createSession(request: NextRequest, response: NextResponse, userId: string, transaction?: Prisma.TransactionClient) {
   const token = randomToken();
   const csrfToken = randomToken();
   const now = new Date();
@@ -25,12 +26,12 @@ export async function createSession(request: NextRequest, response: NextResponse
   const absoluteExpiresAt = new Date(now.getTime() + securityConfig.absoluteTtlSeconds * 1000);
   const fingerprint = getRequestFingerprint(request);
 
-  await prisma.$transaction([
-    prisma.session.updateMany({
+  const persist = async (client: Prisma.TransactionClient) => {
+    await client.session.updateMany({
       where: { userId, revokedAt: null },
       data: { revokedAt: now }
-    }),
-    prisma.session.create({
+    });
+    await client.session.create({
       data: {
         userId,
         tokenHash: sha256(token),
@@ -40,8 +41,10 @@ export async function createSession(request: NextRequest, response: NextResponse
         userAgentHash: fingerprint.userAgentHash,
         ipHash: fingerprint.ipHash
       }
-    })
-  ]);
+    });
+  };
+  if (transaction) await persist(transaction);
+  else await prisma.$transaction(persist);
 
   response.cookies.set(securityConfig.cookieName, token, {
     httpOnly: true,
